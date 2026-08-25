@@ -43,6 +43,10 @@ impl Plugin for UsdPlugin {
         }
         // Intern projected meshes so identical prims share one GPU asset (6d).
         app.init_resource::<route::cache::ProjectionCache>();
+        // Memoize prototype bakes and the untextured placeholder material, so
+        // re-projecting a scatter costs its arrays rather than its library.
+        app.init_resource::<route::cache::PrototypeCache>();
+        app.init_resource::<route::cache::PlaceholderMaterials>();
         // Which USD `purpose` classes are displayed (Phase A). Default: show
         // proxy, hide render + guide.
         app.init_resource::<DisplayPurposes>();

@@ -5,6 +5,8 @@
 //! route only reads the prim-local transform.
 
 use bevy::prelude::*;
+use openusd::sdf::Path;
+use openusd::usd::Stage;
 
 use super::{PrimRoute, RouteCtx};
 use crate::read::xform::{Transform3, read_transform_at};
@@ -21,14 +23,21 @@ fn to_bevy_transform(t: Transform3) -> Transform {
     }
 }
 
-/// The prim's local transform, or identity when none is authored / the read
-/// fails.
-pub fn transform_of(ctx: &RouteCtx) -> Transform {
-    read_transform_at(ctx.stage, ctx.path, ctx.time)
+/// The local transform authored on `prim` at `time`, or identity when none is
+/// authored / the read fails (matching USD's Xformable fallback). Usable off a
+/// bare path, for callers walking a subtree that has no [`RouteCtx`] per prim.
+pub(crate) fn local_transform_at(stage: &Stage, prim: &Path, time: Option<f64>) -> Transform {
+    read_transform_at(stage, prim, time)
         .ok()
         .flatten()
         .map(to_bevy_transform)
         .unwrap_or_default()
+}
+
+/// The prim's local transform, or identity when none is authored / the read
+/// fails.
+pub fn transform_of(ctx: &RouteCtx) -> Transform {
+    local_transform_at(ctx.stage, ctx.path, ctx.time)
 }
 
 impl PrimRoute for XformRoute {

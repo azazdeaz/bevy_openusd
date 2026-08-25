@@ -22,7 +22,11 @@ usd_bevy = { path = "crates/usd_bevy" }
 openusd = { git = "https://github.com/mxpv/openusd", rev = "7934d9f3a375fabc93c14dc96b7900cbd035204d", features = ["geom", "shade"] }
 
 # mara — the egui UI host (window + ribbons/panes) embedding a Bevy viewport.
-mara = { path = "../mara/mara", default-features = false, features = ["window", "bevy"] }
+# A path dep outside this repo breaks any git-dependency resolve of this
+# workspace (Cargo reads every member's manifest, including this root
+# package's, before it can pull usd_bevy over git), so this points at git.
+# Local dev: mara = { path = "../mara/mara", default-features = false, features = ["window", "bevy"] }
+mara = { git = "https://github.com/bresilla/mara", rev = "b792f444f3993ead5406d318e10dde782991afd5", default-features = false, features = ["window", "bevy"] }
 # Native "Open USD…" file picker.
 rfd = "0.15"
 # Detailed, filterable tracing to stderr (the embedded Bevy app has no
@@ -51,7 +55,10 @@ eframe = { version = "0.34", default-features = false, features = ["default_font
 wgpu = { version = "29", default-features = false, features = ["vulkan"] }
 egui-wgpu = { version = "0.34", default-features = false, features = ["winit"] }
 
-# Use the local openusd checkout (carries the USDZ `.usd`-layer content-sniff
+# Use the azazdeaz/openusd fork (carries the USDZ `.usd`-layer content-sniff
 # fix, so Kitchen_set.usdz and friends load). Drop once the fix is upstream.
-[patch."https://github.com/mxpv/openusd"]
-openusd = { path = "../openusd" }
+# Leave commented unless that checkout is based on the pinned rev (7934d9f):
+# the published USDZ branch is cut from 06d619d and lacks Stage::load/unload.
+# [patch."https://github.com/mxpv/openusd"]
+# openusd = { git = "https://github.com/azazdeaz/openusd", rev = "21ca55b" }
+# Local dev: openusd = { path = "../openusd" }

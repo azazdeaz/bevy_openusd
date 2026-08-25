@@ -10,12 +10,15 @@
 //! [`intern_mesh`] falls back to a plain `add`, so routes work either way.
 //! [`crate::UsdPlugin`] inserts it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hash, Hasher};
+use std::sync::Arc;
 
 use bevy::mesh::VertexAttributeValues;
 use bevy::platform::hash::FixedHasher;
 use bevy::prelude::*;
+
+use super::instancer::ProtoPart;
 
 /// Upper bound on distinct interned meshes. The cache holds *strong* handles
 /// (that's what keeps a shared mesh alive), so it must be bounded or a scene
@@ -254,4 +257,180 @@ mod tests {
             "mesh still attaches with no ProjectionCache present"
         );
     }
+}
+
+// ─── Baked prototypes ───────────────────────────────────────────────
+
+/// Upper bound on cached prototype bakes. Prototype libraries are small (a
+/// handful of variations per element), so this only guards against a scene
+/// that scatters an unbounded set of them.
+const MAX_PROTOTYPES: usize = 256;
+
+/// One prototype's baked geometry, and the prims that were read to produce it.
+struct Baked {
+    /// `Arc` so a lookup hands back a long part list without cloning it.
+    parts: Arc<Vec<ProtoPart>>,
+    /// Every prim the bake visited — the walk's actual dependency set, which
+    /// is *not* the same as the prototype's subtree: a prototype holding a
+    /// nested `PointInstancer` bakes prims from wherever that instancer's own
+    /// prototypes live. Missing those is how a stale leaf survives a change to
+    /// the library it came from.
+    reads: HashSet<String>,
+}
+
+/// Baked prototype geometry, keyed by prototype prim path.
+///
+/// A `PointInstancer`'s prototypes are *shared* — the whole point of the
+/// schema — but nothing above this cache knew it: every instancer re-walked
+/// its prototypes' subtrees, re-read every mesh out of USD and re-hashed every
+/// vertex, on every projection. A scene scattering one library from fifteen
+/// instancers paid fifteen identical bakes per frame, which for a prototype
+/// expanding to ~130 meshes is the difference between a slider that drags and
+/// one that doesn't.
+///
+/// [`intern_mesh`] does not help with that: it dedupes the *asset*, after the
+/// read-and-rebuild that costs the time. This caches the walk itself.
+///
+/// **Opt-in**, like [`ProjectionCache`]: absent ⇒ every bake is fresh, so a
+/// bare test `World` behaves exactly as before. [`crate::UsdPlugin`] inserts
+/// it.
+#[derive(Resource, Default)]
+pub struct PrototypeCache {
+    baked: HashMap<String, Baked>,
+    /// The stage time everything in `baked` was read at. A prototype may carry
+    /// time samples, so a scrub invalidates the lot — see [`Self::at_time`].
+    time: Option<f64>,
+}
+
+impl PrototypeCache {
+    /// Number of prototypes currently baked.
+    pub fn len(&self) -> usize {
+        self.baked.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.baked.is_empty()
+    }
+
+    /// Drop everything if `time` isn't what the cache was built at. Called on
+    /// every lookup, so a time scrub needs no separate hook.
+    fn at_time(&mut self, time: Option<f64>) {
+        if self.time != time {
+            self.baked.clear();
+            self.time = time;
+        }
+    }
+
+    /// Drop every bake that read one of the prims in `changed`.
+    ///
+    /// Membership, not prefix matching, and that is the load-bearing part. A
+    /// namespace edit is reported against every *ancestor* of the edited prim
+    /// too (their `primChildren` changed), so the pseudo-root and the scene
+    /// root turn up in the notice for any edit anywhere on the stage — and a
+    /// prefix rule reading those as "the subtree below me changed" would clear
+    /// the cache every frame and buy nothing. What a bake actually depends on
+    /// is the set of prims it read, which [`Baked::reads`] records exactly:
+    /// adding a child to a visited prim changes that prim's `primChildren`,
+    /// and removing one is reported against the removed prim, so both land in
+    /// the set by path.
+    pub fn invalidate<'a>(&mut self, changed: impl IntoIterator<Item = &'a str>) {
+        if self.baked.is_empty() {
+            return;
+        }
+        let changed: HashSet<&str> = changed.into_iter().collect();
+        self.baked
+            .retain(|_, b| !b.reads.iter().any(|r| changed.contains(r.as_str())));
+    }
+}
+
+/// The baked parts for the prototype at `path`, walking it only if this is the
+/// first ask since it last changed.
+///
+/// `bake` is the walk; it runs under the cache miss and hands back both the
+/// parts and the prims it read. Falls back to calling it unconditionally when
+/// there is no [`PrototypeCache`] resource.
+pub(crate) fn cached_prototype(
+    world: &mut World,
+    path: &str,
+    time: Option<f64>,
+    bake: impl FnOnce(&mut World) -> (Vec<ProtoPart>, HashSet<String>),
+) -> Arc<Vec<ProtoPart>> {
+    if world.get_resource::<PrototypeCache>().is_none() {
+        return Arc::new(bake(world).0);
+    }
+    {
+        let mut cache = world.resource_mut::<PrototypeCache>();
+        cache.at_time(time);
+        if let Some(hit) = cache.baked.get(path) {
+            return hit.parts.clone();
+        }
+    }
+    let (parts, reads) = bake(world);
+    let parts = Arc::new(parts);
+    let mut cache = world.resource_mut::<PrototypeCache>();
+    // Bound memory the same way `intern_mesh` does: clear rather than evict,
+    // so the next frame re-bakes what is still in use and drops what isn't.
+    if cache.baked.len() >= MAX_PROTOTYPES {
+        cache.baked.clear();
+    }
+    cache.baked.insert(
+        path.to_string(),
+        Baked {
+            parts: parts.clone(),
+            reads,
+        },
+    );
+    parts
+}
+
+// ─── Placeholder materials ──────────────────────────────────────────
+
+/// Interns the untextured placeholder [`StandardMaterial`] the mesh and
+/// instancer routes attach before [`MaterialRoute`](super::material) resolves
+/// a real binding.
+///
+/// There are exactly two of them — back-face culled and not — but every mesh
+/// baked used to `Assets::add` its own, so a re-projection minted thousands
+/// per frame and left the previous thousands for the asset server to reclaim.
+/// Materials are only ever *replaced* by handle, never mutated through one, so
+/// sharing is safe.
+#[derive(Resource, Default)]
+pub struct PlaceholderMaterials {
+    culled: Option<Handle<StandardMaterial>>,
+    double_sided: Option<Handle<StandardMaterial>>,
+}
+
+/// The shared placeholder material for `double_sided`, adding it on first ask.
+/// Falls back to a fresh `Assets::add` when the resource is absent.
+pub fn placeholder_material(world: &mut World, double_sided: bool) -> Handle<StandardMaterial> {
+    let make = |world: &mut World| {
+        let mut m = StandardMaterial::default();
+        super::apply_double_sided(&mut m, double_sided);
+        world.resource_mut::<Assets<StandardMaterial>>().add(m)
+    };
+    if world.get_resource::<PlaceholderMaterials>().is_none() {
+        return make(world);
+    }
+    let slot = |c: &PlaceholderMaterials| {
+        if double_sided {
+            c.double_sided.clone()
+        } else {
+            c.culled.clone()
+        }
+    };
+    if let Some(existing) = slot(world.resource::<PlaceholderMaterials>())
+        // Not if it was unloaded out from under us — same guard `intern_mesh`
+        // keeps for its handles.
+        && world.resource::<Assets<StandardMaterial>>().contains(&existing)
+    {
+        return existing;
+    }
+    let handle = make(world);
+    let mut cache = world.resource_mut::<PlaceholderMaterials>();
+    if double_sided {
+        cache.double_sided = Some(handle.clone());
+    } else {
+        cache.culled = Some(handle.clone());
+    }
+    handle
 }

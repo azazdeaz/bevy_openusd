@@ -97,7 +97,13 @@ impl PrimRoute for MaterialRoute {
             return;
         };
         let assets = world.get_resource::<AssetServer>().cloned();
-        let material = to_standard_material(&read, assets.as_ref());
+        let mut material = to_standard_material(&read, assets.as_ref());
+        // Reapplied rather than inherited: this replaces the material the
+        // geometry route attached, so the gprim's own `doubleSided` has to be
+        // asked again or binding a material would silently re-cull it.
+        let double_sided =
+            crate::read::geom::read_double_sided(ctx.stage, ctx.path).unwrap_or(false);
+        super::apply_double_sided(&mut material, double_sided);
         let handle = world
             .resource_mut::<Assets<StandardMaterial>>()
             .add(material);

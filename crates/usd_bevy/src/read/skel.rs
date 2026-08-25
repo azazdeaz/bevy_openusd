@@ -234,9 +234,7 @@ pub fn skinned_points_at(
 
     // Fast path: skip prims whose `jointIndices`/`jointWeights` are absent or
     // disagree in length (some assets, e.g. Hummingbird, author them
-    // inconsistently). openusd now *returns an error* for this rather than
-    // panicking, but bailing here avoids building the resolver at all and keeps
-    // the log quiet in the common case.
+    // inconsistently). Bailing here avoids building the resolver at all.
     let n_indices = read_int_vec(stage, mesh_path, "primvars:skel:jointIndices")
         .map(|v| v.len())
         .unwrap_or(0);
@@ -294,18 +292,10 @@ pub fn skinned_points_at(
     // Canonical UsdSkel order: morph blend shapes first, then skin the result.
     let rest = blend_shape_deform(stage, mesh_path, &mesh.points, time).unwrap_or(mesh.points);
     let pts: Vec<gf::Vec3f> = rest.iter().map(|p| gf::Vec3f::from(*p)).collect();
-    // openusd validates the influence data and returns an error (rather than
-    // panicking) on anything inconsistent; fall back to the un-skinned mesh.
-    match skinning.compute_skinned_points(&pts, &skel_xforms) {
-        Ok(d) => Ok(Some(d.into_iter().map(|v| [v.x, v.y, v.z]).collect())),
-        Err(e) => {
-            log::warn!(
-                "usd_bevy::skel: {}: skinning failed ({e}) — showing the mesh un-skinned",
-                mesh_path.as_str()
-            );
-            Ok(None)
-        }
-    }
+    let deformed = skinning.compute_skinned_points(&pts, &skel_xforms);
+    Ok(Some(
+        deformed.into_iter().map(|v| [v.x, v.y, v.z]).collect(),
+    ))
 }
 
 #[cfg(test)]

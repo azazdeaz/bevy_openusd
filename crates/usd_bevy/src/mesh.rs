@@ -89,10 +89,28 @@ pub fn mesh_from_usd_subset(read: &ReadMesh, face_subset: Option<&[i32]>) -> Mes
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, ns);
     } else {
         // `compute_flat_normals` replicates positions so normals are per-face
-        // — correct but bloats the mesh. Smooth normals keep the original
-        // topology and average adjacent face normals. For plain USD stages
-        // without authored normals that's the intuitive default.
-        mesh.compute_smooth_normals();
+        // — correct but bloats the mesh. A smoothed normal keeps the original
+        // topology and averages adjacent faces, which for plain USD stages
+        // without authored normals is the intuitive default.
+        //
+        // Area-weighted rather than Bevy's angle-weighted
+        // `compute_smooth_normals`, which is **unusable at real-world scale**:
+        // it gates each corner's weight on
+        // `ab.length_squared() * ac.length_squared() > f32::EPSILON`, comparing
+        // a length-to-the-fourth against an absolute epsilon. That zeroes the
+        // weight for every corner whose edges are shorter than ~18.6 mm, so a
+        // vertex all of whose triangles are smaller than that accumulates
+        // nothing and ends up with a zero-length normal — which the PBR shader
+        // then normalizes into NaN, and the triangles around it drop out. A
+        // grape leaf tessellated at a few millimeters lost 311 of its 318
+        // normals that way. Scenes authored in meters are exactly the ones
+        // this bites, and USD scenes are usually authored in meters.
+        //
+        // The area-weighted variant carries no such threshold: it accumulates
+        // `triangle_area_normal` directly, so it degrades smoothly instead of
+        // falling off a cliff. Do not "restore" the smooth version without
+        // checking Bevy has fixed that guard.
+        mesh.compute_area_weighted_normals();
     }
     // MikkT vertex tangents — Bevy's PBR shader needs `ATTRIBUTE_TANGENT`
     // to evaluate normal maps correctly. Without them, normal-mapped
@@ -871,6 +889,66 @@ mod hardening_tests {
     use crate::read::geom::SubdivScheme;
 
     /// Minimal `ReadMesh` with the geometry under test and everything else empty.
+    /// Normals must not depend on how big the thing is.
+    ///
+    /// A regression on Bevy's angle-weighted `compute_smooth_normals`, whose
+    /// corner-weight guard compares a length-to-the-fourth against
+    /// `f32::EPSILON` and so silently zeroes every weight below ~18.6 mm of
+    /// edge. A zero-length normal is not a subtle shading error: the PBR
+    /// shader normalizes it into NaN and the triangles around that vertex drop
+    /// out of the image entirely.
+    ///
+    /// The grid here is deliberately *centimeter*-scale, the size real USD
+    /// geometry authored in meters actually has, and the assertion is on unit
+    /// length rather than on any particular weighting — swapping one smoothing
+    /// rule for another is fine, shipping zero normals is not.
+    #[test]
+    fn generated_normals_survive_small_geometry() {
+        // A flat 4x4 quad grid of `step`-meter cells, triangulated. Every
+        // normal must come out +Z and unit length whatever `step` is.
+        let grid = |step: f32| {
+            let n = 5usize;
+            let mut points = Vec::new();
+            for y in 0..n {
+                for x in 0..n {
+                    points.push([x as f32 * step, y as f32 * step, 0.0]);
+                }
+            }
+            let mut indices = Vec::new();
+            for y in 0..n - 1 {
+                for x in 0..n - 1 {
+                    let i = (y * n + x) as i32;
+                    let row = n as i32;
+                    indices.extend_from_slice(&[i, i + 1, i + row + 1]);
+                    indices.extend_from_slice(&[i, i + row + 1, i + row]);
+                }
+            }
+            let counts = vec![3; indices.len() / 3];
+            mesh_from_usd(&mesh(points, counts, indices))
+        };
+
+        // 2 mm is a leaf's margin, 1 m is a floor slab; both must work.
+        for step in [0.002, 0.01, 0.1, 1.0] {
+            let m = grid(step);
+            let Some(VertexAttributeValues::Float32x3(ns)) =
+                m.attribute(Mesh::ATTRIBUTE_NORMAL)
+            else {
+                panic!("{step} m: normals were generated");
+            };
+            for n in ns {
+                let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                assert!(
+                    (len - 1.0).abs() < 1e-3,
+                    "{step} m cells: normal {n:?} has length {len}, not 1"
+                );
+                assert!(
+                    n[2] > 0.99,
+                    "{step} m cells: a flat grid faces +Z, got {n:?}"
+                );
+            }
+        }
+    }
+
     fn mesh(points: Vec<[f32; 3]>, counts: Vec<i32>, indices: Vec<i32>) -> ReadMesh {
         ReadMesh {
             points,

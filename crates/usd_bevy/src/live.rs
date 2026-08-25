@@ -388,6 +388,19 @@ pub fn apply_changes(world: &mut World, live: &LiveStage, map: &mut PrimEntities
     if changes.is_empty() {
         return;
     }
+    // Baked prototypes are memoized across frames, so anything this round
+    // touched has to be dropped before the routes below can hand out a stale
+    // bake. Every changed path, not just the resynced ones: a prototype whose
+    // `points` were rewritten in place is a `changed_info`, and it is just as
+    // stale as one that was redefined.
+    if let Some(mut protos) = world.get_resource_mut::<crate::route::cache::PrototypeCache>() {
+        let touched: Vec<&str> = changes
+            .iter()
+            .flat_map(|c| c.paths())
+            .map(|p| prim_of(p))
+            .collect();
+        protos.invalidate(touched);
+    }
     if changes.iter().any(|c| !c.resynced.is_empty()) {
         reconcile(world, live, map);
         return;

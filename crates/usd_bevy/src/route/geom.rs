@@ -103,9 +103,7 @@ impl MeshRoute {
         );
         let mesh = crate::mesh::mesh_from_usd(&read);
         let mesh_handle = super::cache::intern_mesh(world, mesh);
-        let material = world
-            .resource_mut::<Assets<StandardMaterial>>()
-            .add(StandardMaterial::default());
+        let material = super::cache::placeholder_material(world, read.double_sided);
         if let Ok(mut e) = world.get_entity_mut(entity) {
             e.insert((Mesh3d(mesh_handle), MeshMaterial3d(material)));
             return true;

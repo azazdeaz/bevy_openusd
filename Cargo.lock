@@ -3368,12 +3368,23 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "mara_backend_egui",
  "mara_bevy",
  "mara_core",
  "mara_gpu",
  "pollster",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "mara_backend_egui"
+version = "0.4.1"
+dependencies = [
+ "egui",
+ "egui-scale",
+ "iconflow",
+ "mara_core",
 ]
 
 [[package]]
@@ -3390,20 +3401,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "mara_code"
-version = "0.4.1"
-dependencies = [
- "egui",
-]
-
-[[package]]
 name = "mara_core"
 version = "0.4.1"
 dependencies = [
+ "ahash",
  "egui",
  "iconflow",
- "mara_code",
- "mara_graph",
  "pastel",
 ]
 
@@ -3412,18 +3415,6 @@ name = "mara_gpu"
 version = "0.4.1"
 dependencies = [
  "egui-wgpu",
-]
-
-[[package]]
-name = "mara_graph"
-version = "0.4.1"
-dependencies = [
- "egui",
- "egui-scale",
- "egui-wgpu",
- "slab",
- "smallvec",
- "wgpu",
 ]
 
 [[package]]
@@ -3969,6 +3960,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "openusd"
 version = "0.5.0"
+source = "git+https://github.com/mxpv/openusd?rev=7934d9f3a375fabc93c14dc96b7900cbd035204d#7934d9f3a375fabc93c14dc96b7900cbd035204d"
 dependencies = [
  "anyhow",
  "bitflags 2.11.1",
@@ -4795,9 +4787,6 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
-dependencies = [
- "serde",
-]
 
 [[package]]
 name = "slotmap"

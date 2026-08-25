@@ -116,7 +116,7 @@ pub fn read_mesh(stage: &Stage, prim: &Path) -> anyhow::Result<Option<ReadMesh>>
     let display_color = read_primvar_vec3f(stage, prim, "primvars:displayColor")?;
     let display_opacity = read_primvar_float(stage, prim, "primvars:displayOpacity")?;
     let subsets = read_material_subsets(stage, prim)?;
-    let double_sided = read_bool(stage, prim, "doubleSided")?.unwrap_or(false);
+    let double_sided = read_double_sided(stage, prim)?;
     let extent = read_extent(stage, prim)?;
     let subdivision_scheme = read_token(stage, prim, "subdivisionScheme")?
         .as_deref()
@@ -938,6 +938,16 @@ fn read_double(stage: &Stage, prim: &Path, name: &str) -> anyhow::Result<Option<
     })
 }
 
+/// A gprim's `doubleSided`, defaulting to USD's own default of `false`.
+///
+/// Exposed separately from [`ReadMesh`] because the attribute belongs to the
+/// *gprim* while the thing that has to honour it is the material — and
+/// [`MaterialRoute`](crate::route::material::MaterialRoute) reaches a prim
+/// without ever reading its geometry.
+pub fn read_double_sided(stage: &Stage, prim: &Path) -> anyhow::Result<bool> {
+    Ok(read_bool(stage, prim, "doubleSided")?.unwrap_or(false))
+}
+
 fn read_bool(stage: &Stage, prim: &Path, name: &str) -> anyhow::Result<Option<bool>> {
     Ok(match attr_default(stage, prim, name)? {
         Some(Value::Bool(b)) => Some(b),
@@ -1001,6 +1011,15 @@ fn read_quat_array(
         Some(Value::QuatdVec(v)) => Some(
             v.into_iter()
                 .map(|q| [q.w as f32, q.x as f32, q.y as f32, q.z as f32])
+                .collect(),
+        ),
+        // Half precision is not an exotic case worth skipping: a
+        // PointInstancer's `orientations` is typed `quath[]`, and USD allows
+        // nothing else there. Without this arm every instancer's rotations
+        // are silently dropped and its prototypes all face the same way.
+        Some(Value::QuathVec(v)) => Some(
+            v.into_iter()
+                .map(|q| [q.w.to_f32(), q.x.to_f32(), q.y.to_f32(), q.z.to_f32()])
                 .collect(),
         ),
         _ => None,

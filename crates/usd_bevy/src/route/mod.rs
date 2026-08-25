@@ -38,6 +38,7 @@ use std::sync::Arc;
 
 use bevy::ecs::resource::Resource;
 use bevy::ecs::world::World;
+use bevy::pbr::StandardMaterial;
 use bevy::prelude::Entity;
 use openusd::sdf::Path;
 use openusd::usd::Stage;
@@ -264,4 +265,219 @@ impl SchemaRegistry {
 /// The current [`StageTime`] in `world`, if the resource is present.
 fn time_of(world: &World) -> Option<f64> {
     world.get_resource::<StageTime>().map(|t| t.current)
+}
+
+/// Applies a gprim's `doubleSided` opinion to the material that will shade it.
+///
+/// Bevy back-face culls by default, so a `doubleSided` surface has to turn the
+/// cull mode *off* as well as set the flag — the flag alone only fixes the
+/// lighting of a back face that is still being discarded.
+///
+/// This has to be reapplied by every route that builds a material, not just the
+/// one that reads the geometry: `doubleSided` lives on the gprim while the cull
+/// mode lives on the material, and
+/// [`MaterialRoute`](material::MaterialRoute) *replaces* whatever the geometry
+/// route attached. Miss it there and binding a material to a leaf silently
+/// re-culls it.
+///
+/// One-way on purpose. USD's default is `false`, which is also
+/// [`StandardMaterial`]'s, so an absent opinion must not stomp a material that
+/// asked to be double-sided for some other reason.
+pub(crate) fn apply_double_sided(material: &mut StandardMaterial, double_sided: bool) {
+    if double_sided {
+        material.double_sided = true;
+        material.cull_mode = None;
+    }
+}
+
+#[cfg(test)]
+mod double_sided_tests {
+    use super::*;
+    use crate::live::{LiveStage, PrimEntities, project_stage};
+    use bevy::asset::Assets;
+    use bevy::mesh::Mesh;
+    use bevy::pbr::MeshMaterial3d;
+    use bevy::prelude::{Children, World};
+    use openusd::sdf::Value;
+    use openusd::usd::Stage;
+
+    /// A triangle at `path`, `doubleSided` only when asked for — an absent
+    /// attribute is the case that has to keep culling.
+    fn tri(stage: &Stage, path: &str, double_sided: bool) {
+        stage.define_prim(path).unwrap().set_type_name("Mesh").unwrap();
+        let attr = |name: &str, ty: &str, v: Value| {
+            stage
+                .create_attribute(format!("{path}.{name}").as_str(), ty)
+                .unwrap()
+                .set(v)
+                .unwrap();
+        };
+        attr(
+            "points",
+            "point3f[]",
+            Value::Vec3fVec(vec![
+                [0.0, 0.0, 0.0].into(),
+                [1.0, 0.0, 0.0].into(),
+                [0.0, 1.0, 0.0].into(),
+            ]),
+        );
+        attr("faceVertexCounts", "int[]", Value::IntVec(vec![3]));
+        attr("faceVertexIndices", "int[]", Value::IntVec(vec![0, 1, 2]));
+        if double_sided {
+            attr("doubleSided", "bool", Value::Bool(true));
+        }
+    }
+
+    /// Every way a mesh can reach a material, on one stage: straight through
+    /// the geometry route, through the material route on top of it, and baked
+    /// into an instancer's prototype.
+    fn stage() -> Stage {
+        let stage = Stage::builder().in_memory("double_sided.usda").unwrap();
+        tri(&stage, "/Flat", true);
+        tri(&stage, "/Solid", false);
+
+        tri(&stage, "/Painted", true);
+        stage
+            .create_relationship("/Painted.material:binding")
+            .unwrap()
+            .add_target(openusd::sdf::path("/Red").unwrap())
+            .unwrap();
+        stage.define_prim("/Red").unwrap().set_type_name("Material").unwrap();
+        stage
+            .define_prim("/Red/Surface")
+            .unwrap()
+            .set_type_name("Shader")
+            .unwrap();
+        stage
+            .create_attribute("/Red/Surface.info:id", "token")
+            .unwrap()
+            .set(Value::Token("UsdPreviewSurface".into()))
+            .unwrap();
+        stage
+            .create_attribute("/Red/Surface.inputs:diffuseColor", "color3f")
+            .unwrap()
+            .set(Value::Vec3f([0.8, 0.1, 0.1].into()))
+            .unwrap();
+        stage
+            .create_attribute("/Red.outputs:surface", "token")
+            .unwrap()
+            .set_connections([openusd::sdf::path("/Red/Surface.outputs:surface").unwrap()])
+            .unwrap();
+
+        tri(&stage, "/Leaf", true);
+        stage.define_prim("/PI").unwrap().set_type_name("PointInstancer").unwrap();
+        stage
+            .create_relationship("/PI.prototypes")
+            .unwrap()
+            .add_target(openusd::sdf::path("/Leaf").unwrap())
+            .unwrap();
+        stage
+            .create_attribute("/PI.positions", "point3f[]")
+            .unwrap()
+            .set(Value::Vec3fVec(vec![[0.0, 0.0, 0.0].into()]))
+            .unwrap();
+        stage
+            .create_attribute("/PI.protoIndices", "int[]")
+            .unwrap()
+            .set(Value::IntVec(vec![0]))
+            .unwrap();
+        stage
+    }
+
+    fn projected() -> (World, PrimEntities) {
+        let mut world = World::new();
+        world.insert_resource(Assets::<Mesh>::default());
+        world.insert_resource(Assets::<StandardMaterial>::default());
+        world.insert_resource(SchemaRegistry::builtin());
+        let live = LiveStage::new(stage());
+        let mut map = PrimEntities::default();
+        project_stage(&mut world, &live, &mut map);
+        (world, map)
+    }
+
+    /// Whether the material shading `entity` draws its back faces.
+    fn draws_both_sides(world: &World, entity: Entity) -> bool {
+        let handle = &world
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .expect("a projected gprim carries a material")
+            .0;
+        let m = world
+            .resource::<Assets<StandardMaterial>>()
+            .get(handle)
+            .expect("its handle resolves");
+        m.cull_mode.is_none() && m.double_sided
+    }
+
+    /// The bug this fixes: a `doubleSided` surface was read off the stage and
+    /// then shaded with Bevy's default material, which back-face culls. A
+    /// zero-thickness gprim — a leaf, a card, a sheet of grass — rendered
+    /// *nothing at all* from behind, so a scatter of them came out full of
+    /// holes that moved with the camera.
+    #[test]
+    fn a_double_sided_gprim_draws_from_behind() {
+        let (world, map) = projected();
+        assert!(
+            draws_both_sides(&world, map.entity("/Flat").unwrap()),
+            "straight through the geometry route"
+        );
+        assert!(
+            draws_both_sides(&world, map.entity("/Painted").unwrap()),
+            "and still so once a bound material replaces that placeholder"
+        );
+    }
+
+    /// An instancer bakes its prototypes rather than projecting them as their
+    /// own entities, so they never pass through the geometry route and the
+    /// opinion has to be honoured again during the bake. This is the path a
+    /// scattered leaf actually takes.
+    #[test]
+    fn a_baked_prototype_keeps_its_double_sidedness() {
+        let (world, map) = projected();
+        let instance = world
+            .get::<Children>(map.entity("/PI").unwrap())
+            .expect("the instancer spawned its instances")
+            .iter()
+            .next()
+            .expect("one instance");
+        assert!(
+            draws_both_sides(&world, *instance),
+            "a prototype baked into an instance is not back-face culled"
+        );
+    }
+
+    /// The other half of the contract: USD's default is single-sided, and that
+    /// has to stay Bevy's default too. Turning culling off for everything would
+    /// hide it as thoroughly as leaving it on did.
+    #[test]
+    fn a_plain_gprim_is_still_culled() {
+        let (world, map) = projected();
+        assert!(
+            !draws_both_sides(&world, map.entity("/Solid").unwrap()),
+            "no opinion means USD's default, which is single-sided"
+        );
+    }
+
+    /// One-way, so that an absent USD opinion cannot stomp a material that was
+    /// made double-sided for some other reason.
+    #[test]
+    fn applying_it_never_turns_culling_back_on() {
+        let mut m = StandardMaterial {
+            double_sided: true,
+            cull_mode: None,
+            ..StandardMaterial::default()
+        };
+        apply_double_sided(&mut m, false);
+        assert!(
+            m.double_sided && m.cull_mode.is_none(),
+            "false leaves it alone"
+        );
+
+        let mut m = StandardMaterial::default();
+        assert!(m.cull_mode.is_some(), "Bevy culls by default");
+        apply_double_sided(&mut m, true);
+        assert!(
+            m.double_sided && m.cull_mode.is_none(),
+            "true turns culling off"
+        );
+    }
 }
